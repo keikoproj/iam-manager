@@ -11,108 +11,114 @@ import (
 	"github.com/keikoproj/iam-manager/internal/config"
 )
 
-// roleWith returns an Iamrole with the given generation and annotation values.
-// Empty annotation strings produce an absent annotation, which matches what
-// the controller reads (Go's zero value on a missing map key is also "").
-func roleWith(generation int64, irsa, tags string, status iammanagerv1alpha1.IamroleStatus) *iammanagerv1alpha1.Iamrole {
-	annotations := map[string]string{}
-	if irsa != "" {
-		annotations[config.IRSAAnnotation] = irsa
-	}
-	if tags != "" {
-		annotations[config.IamManagerTagsAnnotation] = tags
-	}
+func baseRole() *iammanagerv1alpha1.Iamrole {
 	return &iammanagerv1alpha1.Iamrole{
 		ObjectMeta: metav1.ObjectMeta{
-			Generation:  generation,
-			Annotations: annotations,
+			Generation: 3,
+			Annotations: map[string]string{
+				config.IRSAAnnotation:           "sa-foo",
+				config.IamManagerTagsAnnotation: "k=v",
+			},
 		},
-		Status: status,
+		Spec: iammanagerv1alpha1.IamroleSpec{
+			PolicyDocument: iammanagerv1alpha1.PolicyDocument{
+				Statement: []iammanagerv1alpha1.Statement{{
+					Effect:   iammanagerv1alpha1.AllowPolicy,
+					Action:   []string{"s3:GetObject"},
+					Resource: []string{"arn:aws:s3:::bucket/*"},
+				}},
+			},
+		},
 	}
 }
 
-func readyStatus(generation int64, irsa, tags string) iammanagerv1alpha1.IamroleStatus {
-	return iammanagerv1alpha1.IamroleStatus{
-		State:                  iammanagerv1alpha1.Ready,
-		ObservedGeneration:     generation,
-		ObservedIRSAAnnotation: irsa,
-		ObservedTagsAnnotation: tags,
+func mustHash(t *testing.T, role *iammanagerv1alpha1.Iamrole) string {
+	t.Helper()
+	h, err := computeReconcileHash(role)
+	if err != nil {
+		t.Fatalf("computeReconcileHash failed: %v", err)
 	}
+	if h == "" {
+		t.Fatal("computeReconcileHash returned an empty hash")
+	}
+	return h
 }
 
-// TestShouldShortCircuitReady exercises the truth table for Change 1. The
-// helper is pure (no I/O, no globals beyond the explicit flag), so we can
-// test every input combination directly without a fake client or envtest.
-func TestShouldShortCircuitReady(t *testing.T) {
-	tests := []struct {
-		name    string
-		role    *iammanagerv1alpha1.Iamrole
-		enabled bool
-		want    bool
+// TestComputeReconcileHash checks which CR changes move the hash. Spec and
+// Iamrole-owned annotations must change it; other metadata must not.
+func TestComputeReconcileHash(t *testing.T) {
+	base := mustHash(t, baseRole())
+
+	if again := mustHash(t, baseRole()); again != base {
+		t.Fatalf("hash is not deterministic: %s != %s", again, base)
+	}
+
+	changes := []struct {
+		name        string
+		mutate      func(r *iammanagerv1alpha1.Iamrole)
+		wantChanged bool
 	}{
-		{
-			name:    "flag off, inputs match — never short-circuit",
-			role:    roleWith(3, "sa-foo", "k=v", readyStatus(3, "sa-foo", "k=v")),
-			enabled: false,
-			want:    false,
-		},
-		{
-			name:    "flag on, all inputs match — short-circuit",
-			role:    roleWith(3, "sa-foo", "k=v", readyStatus(3, "sa-foo", "k=v")),
-			enabled: true,
-			want:    true,
-		},
-		{
-			name:    "generation bumped by spec write — must reconcile",
-			role:    roleWith(4, "sa-foo", "k=v", readyStatus(3, "sa-foo", "k=v")),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "IRSA annotation changed — must reconcile",
-			role:    roleWith(3, "sa-bar", "k=v", readyStatus(3, "sa-foo", "k=v")),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "IRSA annotation added — must reconcile",
-			role:    roleWith(3, "sa-foo", "k=v", readyStatus(3, "", "k=v")),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "IRSA annotation removed — must reconcile",
-			role:    roleWith(3, "", "k=v", readyStatus(3, "sa-foo", "k=v")),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "Tags annotation changed — must reconcile",
-			role:    roleWith(3, "sa-foo", "k=v2", readyStatus(3, "sa-foo", "k=v")),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "Fresh CR with no observed fields (generation=1, observed=0) — must reconcile",
-			role:    roleWith(1, "", "", iammanagerv1alpha1.IamroleStatus{State: iammanagerv1alpha1.Ready}),
-			enabled: true,
-			want:    false,
-		},
-		{
-			name:    "No IRSA / tags annotations and observed empty — short-circuit",
-			role:    roleWith(3, "", "", readyStatus(3, "", "")),
-			enabled: true,
-			want:    true,
-		},
+		{"policy action changed", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Spec.PolicyDocument.Statement[0].Action = []string{"s3:PutObject"}
+		}, true},
+		{"statement added", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Spec.PolicyDocument.Statement = append(r.Spec.PolicyDocument.Statement,
+				iammanagerv1alpha1.Statement{Effect: iammanagerv1alpha1.AllowPolicy,
+					Action: []string{"sqs:SendMessage"}, Resource: []string{"*"}})
+		}, true},
+		{"assume role policy set", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Spec.AssumeRolePolicyDocument = &iammanagerv1alpha1.AssumeRolePolicyDocument{Version: "2012-10-17"}
+		}, true},
+		{"role name set", func(r *iammanagerv1alpha1.Iamrole) { r.Spec.RoleName = "custom" }, true},
+		{"IRSA annotation changed", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Annotations[config.IRSAAnnotation] = "sa-bar"
+		}, true},
+		{"IRSA annotation removed", func(r *iammanagerv1alpha1.Iamrole) {
+			delete(r.Annotations, config.IRSAAnnotation)
+		}, true},
+		{"IRSA annotation set to empty value", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Annotations[config.IRSAAnnotation] = ""
+		}, true},
+		{"tags annotation changed", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Annotations[config.IamManagerTagsAnnotation] = "k=v2"
+		}, true},
+		{"additional-role annotation added", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Annotations[config.IamManagerRoleNameSuffixAnnotation] = "reader"
+		}, true},
+		{"unrelated annotation added", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Annotations["kubectl.kubernetes.io/last-applied-configuration"] = "{}"
+		}, false},
+		{"labels changed", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Labels = map[string]string{"team": "x"}
+		}, false},
+		{"generation and resourceVersion bumped", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Generation = 9
+			r.ResourceVersion = "12345"
+		}, false},
+		{"status changed", func(r *iammanagerv1alpha1.Iamrole) {
+			r.Status = iammanagerv1alpha1.IamroleStatus{State: iammanagerv1alpha1.Ready, RetryCount: 4}
+		}, false},
 	}
 
-	for _, tc := range tests {
+	for _, tc := range changes {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shouldShortCircuitReady(tc.role, tc.enabled)
-			if got != tc.want {
-				t.Fatalf("shouldShortCircuitReady() = %v, want %v", got, tc.want)
+			role := baseRole()
+			tc.mutate(role)
+			changed := mustHash(t, role) != base
+			if changed != tc.wantChanged {
+				t.Fatalf("hash changed = %v, want %v", changed, tc.wantChanged)
 			}
 		})
+	}
+}
+
+// TestComputeReconcileHash_NilAnnotations makes sure a CR without any
+// annotations hashes without error and differs from one with owned annotations.
+func TestComputeReconcileHash_NilAnnotations(t *testing.T) {
+	role := baseRole()
+	role.Annotations = nil
+	if mustHash(t, role) == mustHash(t, baseRole()) {
+		t.Fatal("CR without annotations must not hash the same as one with IRSA/tags annotations")
 	}
 }
 

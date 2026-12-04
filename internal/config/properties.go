@@ -410,8 +410,8 @@ func (p *Properties) DisallowSameAccountDynamoDBAccess() bool {
 
 // IsResyncShortCircuitEnabled reports whether the Ready-path short-circuit
 // is enabled. When true, the reconcile loop skips the AWS GetRole /
-// GetRolePolicy verification if the CR's generation and the IRSA/tags
-// annotations have not changed since the last successful reconcile.
+// GetRolePolicy verification if the hash of the CR's spec and Iamrole-owned
+// annotations matches the hash recorded after the last successful reconcile.
 func (p *Properties) IsResyncShortCircuitEnabled() bool {
 	return p.resyncShortCircuitEnabled == "true"
 }

@@ -17,6 +17,8 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,20 +173,22 @@ func (r *IamroleReconciler) HandleReconcile(ctx context.Context, req ctrl.Reques
 	switch iamRole.Status.State {
 	case iammanagerv1alpha1.Ready:
 
-		// Speed up resync and idle reconciles. When the short-circuit flag is
-		// on and the CR's generation + the IRSA/tags annotations match what we
-		// last reconciled successfully, the desired state is already in AWS.
-		// Skip the IAM.GetRole / IAM.GetRolePolicy / per-SA reads — they
-		// account for ~90%+ of steady-state AWS calls.
+		// Short-circuit: when the flag is on and the hash of the CR inputs
+		// (spec + Iamrole-owned annotations) matches the hash recorded after the
+		// last successful reconcile, the desired state is already in AWS. Skip
+		// the IAM.GetRole / IAM.GetRolePolicy / per-SA reads, which account for
+		// most steady-state AWS calls.
 		//
-		// Safety: generation is apiserver-owned and bumps only on spec writes;
-		// the two annotations are the only metadata this loop reads. Drift
-		// caused outside the controller is intentionally not detected here —
-		// drift recovery remains the cron's job.
-		if shouldShortCircuitReady(iamRole, config.Props.IsResyncShortCircuitEnabled()) {
-			log.V(1).Info("Ready short-circuit: CR inputs match last reconcile, skipping AWS verification",
-				"generation", iamRole.Generation)
-			return successRequeueIt()
+		// Drift made outside the controller is not detected on this path.
+		// Turn the flag off to restore full verification on every reconcile.
+		if config.Props.IsResyncShortCircuitEnabled() {
+			if currentHash, err := computeReconcileHash(iamRole); err != nil {
+				log.Error(err, "unable to compute reconcile hash, falling back to AWS verification")
+			} else if currentHash == iamRole.Status.LastReconciledHash {
+				log.V(1).Info("Ready short-circuit: reconcile hash unchanged, skipping AWS verification",
+					"hash", currentHash)
+				return successRequeueIt()
+			}
 		}
 
 		// This can be update request or a duplicate Requeue for the previous status change to Ready
@@ -401,18 +405,36 @@ func (r *IamroleReconciler) ConstructCreateIAMRoleInput(ctx context.Context, iam
 	return input, nil, nil
 }
 
-// shouldShortCircuitReady reports whether the Ready-path reconcile can skip
-// AWS verification because the CR's inputs match the last successful
-// reconcile. The decision is intentionally pure: no I/O, no clock, no global
-// state beyond the explicit flag — so it's trivially testable. Returns false
-// when the flag is off so the caller falls through to the existing behavior.
-func shouldShortCircuitReady(iamRole *iammanagerv1alpha1.Iamrole, flagEnabled bool) bool {
-	if !flagEnabled {
-		return false
+// reconcileHashInput is the data hashed to detect a change in what the
+// controller must write to AWS.
+type reconcileHashInput struct {
+	Spec        iammanagerv1alpha1.IamroleSpec `json:"spec"`
+	Annotations map[string]string              `json:"annotations,omitempty"`
+}
+
+// computeReconcileHash returns a hex SHA-256 of the CR's spec plus the
+// Iamrole-owned annotations listed in config.IamroleOwnedAnnotations. Other
+// annotations and all other metadata are ignored, so unrelated edits (for
+// example kubectl last-applied-configuration) do not force an AWS
+// verification. An absent annotation is left out, so absent and present with
+// an empty value hash differently. encoding/json sorts map keys, so the
+// result is deterministic.
+func computeReconcileHash(iamRole *iammanagerv1alpha1.Iamrole) (string, error) {
+	in := reconcileHashInput{Spec: iamRole.Spec}
+	for _, key := range config.IamroleOwnedAnnotations {
+		if value, ok := iamRole.Annotations[key]; ok {
+			if in.Annotations == nil {
+				in.Annotations = map[string]string{}
+			}
+			in.Annotations[key] = value
+		}
 	}
-	return iamRole.Status.ObservedGeneration == iamRole.Generation &&
-		iamRole.Status.ObservedIRSAAnnotation == iamRole.Annotations[config.IRSAAnnotation] &&
-		iamRole.Status.ObservedTagsAnnotation == iamRole.Annotations[config.IamManagerTagsAnnotation]
+	data, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 type StatusUpdatePredicate struct {
@@ -483,14 +505,16 @@ func (r *IamroleReconciler) UpdateStatus(ctx context.Context, iamRole *iammanage
 		status.LastUpdatedTimestamp = metav1.Now()
 	}
 
-	// On every successful Ready write, record the inputs that drove this
-	// reconcile so the next pass can short-circuit when they haven't changed.
-	// We do this in UpdateStatus rather than at each call site so the
-	// bookkeeping can't be forgotten.
+	// On every successful Ready write, record the hash of the inputs that
+	// drove this reconcile so the next pass can short-circuit when they are
+	// unchanged. Done here rather than at each call site so it cannot be
+	// forgotten. A non-Ready status is written without a hash.
 	if status.State == iammanagerv1alpha1.Ready {
-		status.ObservedGeneration = iamRole.Generation
-		status.ObservedIRSAAnnotation = iamRole.Annotations[config.IRSAAnnotation]
-		status.ObservedTagsAnnotation = iamRole.Annotations[config.IamManagerTagsAnnotation]
+		hash, err := computeReconcileHash(iamRole)
+		if err != nil {
+			log.Error(err, "unable to compute reconcile hash, next reconcile will verify against AWS")
+		}
+		status.LastReconciledHash = hash
 	}
 
 	iamRole.Status = status

@@ -71,8 +71,8 @@ const (
 	propertyDisallowSameAccountDynamoDBAccess = "iam.policy.dynamodb.same.account.disallow"
 
 	// Skip the AWS GetRole/GetRolePolicy verification on the Ready reconcile
-	// path when the CR inputs (generation + IRSA/tags annotations) match what
-	// was last reconciled. Speeds up cron-driven resync and any idle reconcile
+	// path when the hash of the CR inputs (spec + Iamrole-owned annotations)
+	// matches the hash recorded in status after the last successful reconcile. Speeds up cron-driven resync and any idle reconcile
 	// where nothing has changed. Opt-in.
 	propertyResyncShortCircuitEnabled = "controller.resync.shortcircuit.enabled"
 
@@ -101,6 +101,16 @@ const (
 	// per CR; CRs without this annotation are unaffected.
 	IamManagerRoleNameSuffixAnnotation = "iammanager.keikoproj.io/additional-role"
 )
+
+// IamroleOwnedAnnotations lists the annotations on an Iamrole CR that change
+// what the controller writes to AWS. They are hashed with the spec to decide
+// whether a Ready CR needs reconciling. Add any new Iamrole annotation that
+// the controller reads to this list.
+var IamroleOwnedAnnotations = []string{
+	IRSAAnnotation,
+	IamManagerTagsAnnotation,
+	IamManagerRoleNameSuffixAnnotation,
+}
 
 const (
 	ControllerMinimumDesiredFrequency = 1800

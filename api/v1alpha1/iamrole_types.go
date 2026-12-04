@@ -192,25 +192,14 @@ type IamroleStatus struct {
 	// +optional
 	LastUpdatedTimestamp metav1.Time `json:"lastUpdatedTimestamp,omitempty"`
 
-	// ObservedGeneration is the metadata.generation of the CR that was last
-	// successfully reconciled to AWS. Combined with the observed annotation
-	// values below, lets the Ready-path short-circuit skip the AWS
-	// GetRole/GetRolePolicy verification when nothing the controller reads
-	// has changed.
+	// LastReconciledHash is a SHA-256 hash of the CR's spec plus the
+	// Iamrole-owned annotations (IRSA service account, custom tags,
+	// additional-role suffix), recorded after the last successful reconcile.
+	// On the next Ready reconcile the controller recomputes the hash and, when
+	// it matches, skips the AWS GetRole/GetRolePolicy verification.
+	// Empty means no hash has been recorded yet.
 	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-
-	// ObservedIRSAAnnotation is the value of the IRSA service-account
-	// annotation (iam.amazonaws.com/irsa-service-account) at the time of the
-	// last successful reconcile. Empty string means the annotation was absent.
-	// +optional
-	ObservedIRSAAnnotation string `json:"observedIRSAAnnotation,omitempty"`
-
-	// ObservedTagsAnnotation is the value of the custom-tags annotation
-	// (iammanager.keikoproj.io/tags) at the time of the last successful
-	// reconcile. Empty string means the annotation was absent.
-	// +optional
-	ObservedTagsAnnotation string `json:"observedTagsAnnotation,omitempty"`
+	LastReconciledHash string `json:"lastReconciledHash,omitempty"`
 }
 
 type State string

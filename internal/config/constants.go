@@ -72,8 +72,10 @@ const (
 
 	// Skip the AWS GetRole/GetRolePolicy verification on the Ready reconcile
 	// path when the hash of the CR inputs (spec + Iamrole-owned annotations)
-	// matches the hash recorded in status after the last successful reconcile. Speeds up cron-driven resync and any idle reconcile
-	// where nothing has changed. Opt-in.
+	// matches the hash recorded in status after the last successful reconcile.
+	// Speeds up cron-driven resync and any idle reconcile where nothing has
+	// changed. While enabled, drift made outside the controller (in AWS or
+	// on the IRSA ServiceAccount) is not repaired by the cron. Opt-in.
 	propertyResyncShortCircuitEnabled = "controller.resync.shortcircuit.enabled"
 
 	// Drop watch events from periodic informer resync (ResourceVersion

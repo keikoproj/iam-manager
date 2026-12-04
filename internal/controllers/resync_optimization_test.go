@@ -16,8 +16,9 @@ func baseRole() *iammanagerv1alpha1.Iamrole {
 		ObjectMeta: metav1.ObjectMeta{
 			Generation: 3,
 			Annotations: map[string]string{
-				config.IRSAAnnotation:           "sa-foo",
-				config.IamManagerTagsAnnotation: "k=v",
+				config.IRSAAnnotation:                     "sa-foo",
+				config.IamManagerTagsAnnotation:           "k=v",
+				config.IamManagerRoleNameSuffixAnnotation: "writer",
 			},
 		},
 		Spec: iammanagerv1alpha1.IamroleSpec{
@@ -82,8 +83,11 @@ func TestComputeReconcileHash(t *testing.T) {
 		{"tags annotation changed", func(r *iammanagerv1alpha1.Iamrole) {
 			r.Annotations[config.IamManagerTagsAnnotation] = "k=v2"
 		}, true},
-		{"additional-role annotation added", func(r *iammanagerv1alpha1.Iamrole) {
+		{"additional-role annotation changed", func(r *iammanagerv1alpha1.Iamrole) {
 			r.Annotations[config.IamManagerRoleNameSuffixAnnotation] = "reader"
+		}, true},
+		{"additional-role annotation removed", func(r *iammanagerv1alpha1.Iamrole) {
+			delete(r.Annotations, config.IamManagerRoleNameSuffixAnnotation)
 		}, true},
 		{"unrelated annotation added", func(r *iammanagerv1alpha1.Iamrole) {
 			r.Annotations["kubectl.kubernetes.io/last-applied-configuration"] = "{}"
@@ -109,6 +113,18 @@ func TestComputeReconcileHash(t *testing.T) {
 				t.Fatalf("hash changed = %v, want %v", changed, tc.wantChanged)
 			}
 		})
+	}
+}
+
+// TestComputeReconcileHash_AdditionalRoleAdded covers adding the
+// additional-role annotation to a CR that did not have it. It does not bump
+// metadata.generation, so only the hash can catch it.
+func TestComputeReconcileHash_AdditionalRoleAdded(t *testing.T) {
+	without := baseRole()
+	delete(without.Annotations, config.IamManagerRoleNameSuffixAnnotation)
+	with := baseRole()
+	if mustHash(t, without) == mustHash(t, with) {
+		t.Fatal("adding the additional-role annotation must change the hash")
 	}
 }
 

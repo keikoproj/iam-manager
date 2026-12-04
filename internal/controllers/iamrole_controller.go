@@ -179,8 +179,12 @@ func (r *IamroleReconciler) HandleReconcile(ctx context.Context, req ctrl.Reques
 		// the IAM.GetRole / IAM.GetRolePolicy / per-SA reads, which account for
 		// most steady-state AWS calls.
 		//
-		// Drift made outside the controller is not detected on this path.
-		// Turn the flag off to restore full verification on every reconcile.
+		// Trade-off: the cron resync also enters here, so while the flag is on
+		// neither the cron nor any other Ready reconcile repairs drift made
+		// outside the controller (IAM role/policy edited in AWS, IRSA
+		// ServiceAccount edited or deleted) until the CR's hashed inputs
+		// change. Turn the flag off to restore full verification on every
+		// reconcile.
 		if config.Props.IsResyncShortCircuitEnabled() {
 			if currentHash, err := computeReconcileHash(iamRole); err != nil {
 				log.Error(err, "unable to compute reconcile hash, falling back to AWS verification")

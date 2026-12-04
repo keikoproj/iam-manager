@@ -97,68 +97,89 @@ func NewIAM(region string, disallowSameAccountDynamoDBAccess bool) *IAM {
 	}
 }
 
-// EnsureRole ensures that a role exists, and that it has the appropriate configuration
+// EnsureRole ensures that a role exists, and that it has the appropriate configuration.
+// For a role that already exists, it compares each setting with AWS and only calls the
+// write APIs for settings that differ.
 func (i *IAM) EnsureRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleResponse, error) {
 	log := logging.Logger(ctx, "awsapi", "iam", "EnsureRole")
 	log = log.WithValues("roleName", req.Name)
 
 	// Get the role, or create it.
 	log.V(1).Info("Verifying that IAM Role exists")
-	role, err := i.GetOrCreateRole(ctx, req)
+	role, existing, err := i.getOrCreateRole(ctx, req)
 	if err != nil {
 		return &IAMRoleResponse{}, err
 	}
 
 	//Verify tags
 	log.V(1).Info("Verifying Tags")
-	_, err = i.VerifyTags(ctx, req)
-
+	tags, err := i.verifyTags(ctx, req)
 	if err != nil {
 		return &IAMRoleResponse{}, err
 	}
 
+	if existing != nil {
+		if err := i.syncExistingRole(ctx, req, existing, tags); err != nil {
+			log.Error(err, "Error while updating role")
+			return &IAMRoleResponse{}, err
+		}
+		return role, nil
+	}
+
+	// The role was just created: write every setting.
+	if err := i.configureNewRole(ctx, req); err != nil {
+		return &IAMRoleResponse{}, err
+	}
+	return role, nil
+}
+
+// configureNewRole writes the tags, permission boundary, managed policies and inline policy
+// of a role that was just created.
+func (i *IAM) configureNewRole(ctx context.Context, req IAMRoleRequest) error {
+	log := logging.Logger(ctx, "awsapi", "iam", "configureNewRole")
+	log = log.WithValues("roleName", req.Name)
+
 	//Attach a tag
 	log.V(1).Info("Attaching Tag")
-	_, err = i.TagRole(ctx, req)
-
-	if err != nil {
-		return &IAMRoleResponse{}, err
+	if _, err := i.TagRole(ctx, req); err != nil {
+		return err
 	}
 
 	//Add permission boundary
 	log.V(1).Info("Attaching Permission Boundary")
-	err = i.AddPermissionBoundary(ctx, req)
-
-	if err != nil {
-		return &IAMRoleResponse{}, err
+	if err := i.AddPermissionBoundary(ctx, req); err != nil {
+		return err
 	}
 
 	//Attach managed role policy
 	log.V(1).Info("Attaching Managed policies")
 	for _, policy := range req.ManagedPolicies {
 		if policy != "" {
-			err = i.AttachManagedRolePolicy(ctx, policy, req.Name)
-			if err != nil {
+			if err := i.AttachManagedRolePolicy(ctx, policy, req.Name); err != nil {
 				log.Error(err, "Error while attaching managed policy", "policy", policy)
-				return &IAMRoleResponse{}, err
+				return err
 			}
 		}
 	}
 
 	log.V(1).Info("Attaching Inline role policies")
-
-	_, err = i.UpdateRole(ctx, req)
-	if err != nil {
+	if _, err := i.UpdateRole(ctx, req); err != nil {
 		log.Error(err, "Error while updating role")
-		return &IAMRoleResponse{}, err
+		return err
 	}
-
-	return role, nil
+	return nil
 }
 
 // GetOrCreateRole will try to create a new IAM Role in AWS. If it exists already, it will
 // use that role. In either case we return back an IAMRoleResponse{} object.
 func (i *IAM) GetOrCreateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleResponse, error) {
+	resp, _, err := i.getOrCreateRole(ctx, req)
+	return resp, err
+}
+
+// getOrCreateRole works like GetOrCreateRole and also returns the role as AWS reported it
+// when the role already existed. The returned *iam.Role is nil when the role was just created.
+func (i *IAM) getOrCreateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleResponse, *iam.Role, error) {
 	log := logging.Logger(ctx, "awsapi", "iam", "GetOrCreateRole")
 	log = log.WithValues("roleName", req.Name)
 
@@ -170,29 +191,37 @@ func (i *IAM) GetOrCreateRole(ctx context.Context, req IAMRoleRequest) (*IAMRole
 			case iam.ErrCodeNoSuchEntityException:
 				log.Info("Role does not already exist")
 			default:
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	if getResp != nil {
-		return NewIAMRoleResponseFromGetRole(*getResp), nil
+	if getResp != nil && getResp.Role != nil {
+		return NewIAMRoleResponseFromGetRole(*getResp), getResp.Role, nil
 	}
 
 	// If the role already exists - we'll figure that out based on the error that is returned by AWS.
 	createResp, err := i.CreateRole(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if createResp != nil {
-		return NewIAMRoleResponseFromCreateRole(*createResp), nil
+		return NewIAMRoleResponseFromCreateRole(*createResp), nil, nil
 	}
 
 	// if we got here, something really strange happened.. we got no errors, but also no responses?
-	return nil, nil
+	return nil, nil, nil
 }
 
 // VerifyTags function verifies the tags attached to the role
 func (i *IAM) VerifyTags(ctx context.Context, req IAMRoleRequest) (*IAMRoleResponse, error) {
+	if _, err := i.verifyTags(ctx, req); err != nil {
+		return nil, err
+	}
+	return &IAMRoleResponse{}, nil
+}
+
+// verifyTags works like VerifyTags and also returns the tags that are on the role.
+func (i *IAM) verifyTags(ctx context.Context, req IAMRoleRequest) ([]*iam.Tag, error) {
 	log := logging.Logger(ctx, "awsapi", "iam", "VerifyTags")
 	log = log.WithValues("roleName", req.Name)
 	log.V(1).Info("Initiating api call")
@@ -226,7 +255,7 @@ func (i *IAM) VerifyTags(ctx context.Context, req IAMRoleRequest) (*IAMRoleRespo
 		return nil, fmt.Errorf("role name %s in AWS is not available. %s", req.Name, RoleExistsAlreadyForOtherNamespace)
 	}
 
-	return &IAMRoleResponse{}, nil
+	return listTags.Tags, nil
 }
 
 // TagRole tags role with appropriate tags
@@ -327,6 +356,28 @@ func (i *IAM) AddPermissionBoundary(ctx context.Context, req IAMRoleRequest) err
 func (i *IAM) UpdateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleResponse, error) {
 	log := logging.Logger(ctx, "awsapi", "iam", "UpdateRole")
 	log = log.WithValues("roleName", req.Name)
+
+	if err := i.updateRoleSettings(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := i.updateAssumeRolePolicy(ctx, req); err != nil {
+		return nil, err
+	}
+	// Attach the Inline policy
+	log.V(1).Info("AssumeRole Policy is successfully updated")
+
+	if err := i.ValidateAllowSameAccountDynamoDBAccess(ctx, req); err != nil {
+		log.V(1).Error(err, "validation error")
+		return nil, err
+	}
+
+	return i.AttachInlineRolePolicy(ctx, req)
+}
+
+// updateRoleSettings calls UpdateRole to set the role's description and max session duration.
+func (i *IAM) updateRoleSettings(ctx context.Context, req IAMRoleRequest) error {
+	log := logging.Logger(ctx, "awsapi", "iam", "UpdateRole")
+	log = log.WithValues("roleName", req.Name)
 	log.V(1).Info("initiating api call")
 
 	input := &iam.UpdateRoleInput{
@@ -336,7 +387,7 @@ func (i *IAM) UpdateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleRespo
 	}
 	if err := input.Validate(); err != nil {
 		log.Error(err, "input validation failed")
-		return nil, err
+		return err
 	}
 	_, err := i.Client.UpdateRole(input)
 	if err != nil {
@@ -357,10 +408,15 @@ func (i *IAM) UpdateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleRespo
 			log.Error(err, "error in update role")
 			//If access denied, one use case would be it is an existing role and we need to first attach permission boundary
 		}
-		return nil, err
+		return err
 	}
-	//If it is already here means update role is successful, lets move on to Update Assume role policy
-	//Lets double check this -- do we want to do this for every update?
+	return nil
+}
+
+// updateAssumeRolePolicy calls UpdateAssumeRolePolicy to set the role's trust policy.
+func (i *IAM) updateAssumeRolePolicy(ctx context.Context, req IAMRoleRequest) error {
+	log := logging.Logger(ctx, "awsapi", "iam", "UpdateRole")
+	log = log.WithValues("roleName", req.Name)
 	log.V(1).Info("Initiating api call", "api", "UpdateAssumeRolePolicy")
 
 	inputPolicy := &iam.UpdateAssumeRolePolicyInput{
@@ -370,10 +426,10 @@ func (i *IAM) UpdateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleRespo
 
 	if err := inputPolicy.Validate(); err != nil {
 		log.Error(err, "input validation failed")
-		return nil, err
+		return err
 	}
 
-	_, err = i.Client.UpdateAssumeRolePolicy(inputPolicy)
+	_, err := i.Client.UpdateAssumeRolePolicy(inputPolicy)
 	if err != nil {
 		if aerr, ok := err.(awserr.Error); ok {
 			switch aerr.Code() {
@@ -391,17 +447,9 @@ func (i *IAM) UpdateRole(ctx context.Context, req IAMRoleRequest) (*IAMRoleRespo
 			// Message from an error.
 			log.Error(err, err.Error())
 		}
-		return nil, err
+		return err
 	}
-	// Attach the Inline policy
-	log.V(1).Info("AssumeRole Policy is successfully updated")
-
-	if err = i.ValidateAllowSameAccountDynamoDBAccess(ctx, req); err != nil {
-		log.V(1).Error(err, "validation error")
-		return nil, err
-	}
-
-	return i.AttachInlineRolePolicy(ctx, req)
+	return nil
 }
 
 // getActions extracts actions from the statement entry
@@ -464,20 +512,34 @@ func (i *IAM) ValidateAllowSameAccountDynamoDBAccess(ctx context.Context, req IA
 		log.Error(err, "Failed to decode policy document")
 		return err
 	}
-	log.V(1).Info("existing policy document", "policy", existingPolicyDoc)
+
+	return validateSameAccountDynamoDBAccess(ctx, req, awsAccount, &existingPolicyDoc)
+}
+
+// validateSameAccountDynamoDBAccess rejects a new inline policy that grants DynamoDB access to
+// the cluster's own AWS account unless the existing inline policy already did. existingPolicyDoc
+// is the decoded existing inline policy, or nil if the role has none.
+func validateSameAccountDynamoDBAccess(ctx context.Context, req IAMRoleRequest, awsAccount string, existingPolicyDoc *string) error {
+	log := logging.Logger(ctx, "awsapi", "iam", "ValidateAllowSameAccountDynamoDBAccess")
+
+	if existingPolicyDoc == nil {
+		log.V(1).Info("No existing role policy. proceeding to create inline policy")
+		return nil
+	}
+	log.V(1).Info("existing policy document", "policy", *existingPolicyDoc)
 	log.V(1).Info("requested policy document", "policy", req.PermissionPolicy)
 
 	// Check if the existing inline policy 'custom' has DynamoDB access
-	if HasDynamoDBAccessByAccount(existingPolicyDoc, awsAccount) {
+	if HasDynamoDBAccessByAccount(*existingPolicyDoc, awsAccount) {
 		// Proceed to create inline policy
-		log.V(1).Info("Existing policy has DynamoDB access to Cluster AWS account, allowing new policy", "existingPolicy", existingPolicyDoc)
+		log.V(1).Info("Existing policy has DynamoDB access to Cluster AWS account, allowing new policy", "existingPolicy", *existingPolicyDoc)
 		return nil
 	}
 
 	if HasDynamoDBAccessByAccount(req.PermissionPolicy, awsAccount) {
 		// Validate new input of custom inline policy
 		log.V(1).Error(fmt.Errorf("validation error"), "existing policy doesn't have DynamoDB access to the same AWS account, and new permission policy has DynamoDB access to the same AWS account",
-			"existingPolicy", existingPolicyDoc, "newPolicy", req.PermissionPolicy)
+			"existingPolicy", *existingPolicyDoc, "newPolicy", req.PermissionPolicy)
 
 		return fmt.Errorf("existing policy doesn't have DynamoDB access to the same AWS account, and new permission policy has DynamoDB access to the same AWS account")
 	}

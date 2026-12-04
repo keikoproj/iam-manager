@@ -52,6 +52,13 @@ const (
 	// propertyResyncPeriod is the cache resync period in seconds; 0 disables resync (controller-runtime)
 	propertyResyncPeriod = "controller.resync.period"
 
+	// propertyPriorityQueueEnabled turns the controller-runtime priority queue
+	// on or off for the Iamrole controller. With it on, events from the initial
+	// list and from cache resyncs are queued at low priority, so real changes are
+	// reconciled first. Default true (the controller-runtime default); only the
+	// literal "false" turns it off.
+	propertyPriorityQueueEnabled = "controller.priorityqueue.enabled"
+
 	//propertyClusterName can be used to set cluster name
 	propertyClusterName = "k8s.cluster.name"
 

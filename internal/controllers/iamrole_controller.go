@@ -30,6 +30,7 @@ import (
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -411,16 +412,27 @@ func (StatusUpdatePredicate) Update(e event.UpdateEvent) bool {
 // SetupWithManager sets up manager with controller
 // GenerationChangedPredicate will take care of not allowing to trigger reconcile for every time status update happens
 func (r *IamroleReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	maxConcurrent := config.Props.MaxConcurrentReconciles()
-	if maxConcurrent < 1 {
-		maxConcurrent = config.DefaultMaxConcurrentReconciles
-	}
 	//Lets try to predicate based on Status retry count
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&iammanagerv1alpha1.Iamrole{}).
 		WithEventFilter(StatusUpdatePredicate{}).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
+		WithOptions(iamroleControllerOptions()).
 		Complete(r)
+}
+
+// iamroleControllerOptions builds the Iamrole controller options from config.
+// UsePriorityQueue is always set explicitly so the queue type follows
+// controller.priorityqueue.enabled instead of the controller-runtime default,
+// which can change between releases.
+func iamroleControllerOptions() controller.Options {
+	maxConcurrent := config.Props.MaxConcurrentReconciles()
+	if maxConcurrent < 1 {
+		maxConcurrent = config.DefaultMaxConcurrentReconciles
+	}
+	return controller.Options{
+		MaxConcurrentReconciles: maxConcurrent,
+		UsePriorityQueue:        ptr.To(config.Props.IsPriorityQueueEnabled()),
+	}
 }
 
 // UpdateStatus function updates the status based on the process step

@@ -35,6 +35,7 @@ type Properties struct {
 	controllerDesiredFrequency        int
 	maxConcurrentReconciles           int
 	resyncPeriodSeconds               int
+	priorityQueueEnabled              string
 	clusterName                       string
 	isIRSAEnabled                     string
 	clusterOIDCIssuerUrl              string
@@ -177,6 +178,13 @@ func LoadProperties(env string, cm ...*v1.ConfigMap) error {
 		Props.resyncPeriodSeconds = n
 	} else {
 		Props.resyncPeriodSeconds = DefaultResyncPeriodSeconds
+	}
+
+	// Default on, to match controller-runtime. Only the literal "false" turns it off.
+	if cm[0].Data[propertyPriorityQueueEnabled] == "false" {
+		Props.priorityQueueEnabled = "false"
+	} else {
+		Props.priorityQueueEnabled = "true"
 	}
 
 	awsAccountID := cm[0].Data[propertyAWSAccountID]
@@ -327,6 +335,13 @@ func (p *Properties) ResyncPeriodSeconds() int {
 	return p.resyncPeriodSeconds
 }
 
+// IsPriorityQueueEnabled reports whether the Iamrole controller uses the
+// controller-runtime priority queue. True unless the configmap sets
+// controller.priorityqueue.enabled to "false".
+func (p *Properties) IsPriorityQueueEnabled() bool {
+	return p.priorityQueueEnabled != "false"
+}
+
 // LogStartupConfig dumps the loaded config to the given logger at startup.
 func (p *Properties) LogStartupConfig(log logr.Logger) {
 	if p == nil {
@@ -345,6 +360,7 @@ func (p *Properties) LogStartupConfig(log logr.Logger) {
 		"controller.desired.frequency", p.ControllerDesiredFrequency(),
 		"controller.max.concurrent.reconciles", p.MaxConcurrentReconciles(),
 		"controller.resync.period", p.ResyncPeriodSeconds(),
+		"controller.priorityqueue.enabled", p.IsPriorityQueueEnabled(),
 		"iam.managed.permission.boundary.policy", p.ManagedPermissionBoundaryPolicy(),
 		"iam.default.trust.policy.length", len(p.DefaultTrustPolicy()),
 		"allowed.policy.actions", p.AllowedPolicyAction(),

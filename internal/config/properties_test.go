@@ -212,3 +212,44 @@ func (s *PropertiesSuite) TestIsIRSARegionalEndpointDisabled(c *check.C) {
 	value := Props.IsIRSARegionalEndpointDisabled()
 	c.Assert(value, check.Equals, false)
 }
+
+// The priority queue flag defaults to true (the controller-runtime default)
+// when the key is absent, and only the literal "false" turns it off.
+func (s *PropertiesSuite) TestPriorityQueueEnabledFlag(c *check.C) {
+	prev := Props
+	defer func() { Props = prev }()
+
+	cases := []struct {
+		value   string
+		present bool
+		want    bool
+	}{
+		{present: false, want: true},
+		{value: "true", present: true, want: true},
+		{value: "false", present: true, want: false},
+		{value: "False", present: true, want: true},
+		{value: "0", present: true, want: true},
+		{value: "", present: true, want: true},
+	}
+	for _, tc := range cases {
+		data := map[string]string{"aws.accountId": "123456789012"}
+		if tc.present {
+			data["controller.priorityqueue.enabled"] = tc.value
+		}
+		Props = nil
+		err := LoadProperties("", &v1.ConfigMap{Data: data})
+		c.Assert(err, check.IsNil)
+		c.Assert(Props.IsPriorityQueueEnabled(), check.Equals, tc.want,
+			check.Commentf("present=%v value=%q", tc.present, tc.value))
+	}
+}
+
+// LoadProperties("LOCAL") never sets the flag, so it must still read as enabled.
+func (s *PropertiesSuite) TestPriorityQueueEnabledLocalDefault(c *check.C) {
+	prev := Props
+	defer func() { Props = prev }()
+
+	Props = nil
+	c.Assert(LoadProperties("LOCAL"), check.IsNil)
+	c.Assert(Props.IsPriorityQueueEnabled(), check.Equals, true)
+}
